@@ -19,3 +19,4 @@ local.properties
 
 # Personal learning notes (kept local, never uploaded)
 /learning/
+__pycache__/

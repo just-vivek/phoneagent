@@ -28,7 +28,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = 10
+VERSION = 11
 TERMUX_HOME = "/data/data/com.termux/files/home"
 
 
@@ -292,16 +292,37 @@ def port_candidates():
     return list(dict.fromkeys(ports))
 
 
+def adb_states():
+    """Every entry in ADB's list, as {serial: state} ("device", "offline", ...)."""
+    out = adb("devices", timeout=10)
+    return dict(l.split("\t", 1) for l in out.splitlines()[1:] if "\t" in l)
+
+
+def drop_stale():
+    """Disconnect local entries that aren't a working connection. Without this,
+    every port tried while searching stays listed as "offline", and plain
+    `adb shell` then fails with "more than one device"."""
+    for serial, state in adb_states().items():
+        if state != "device" and serial.startswith(("localhost:", "127.0.0.1:")):
+            adb("disconnect", serial, timeout=10)
+
+
 def try_connect(port):
-    message = adb("connect", f"localhost:{port}")
-    devices = adb_devices()
-    if devices:
+    serial = f"localhost:{port}"
+    message = adb("connect", serial)
+    state = adb_states().get(serial)
+    if state not in (None, "device"):  # may still be finishing the handshake
+        time.sleep(0.5)
+        state = adb_states().get(serial)
+    if state == "device":
         try:
             with open(PORT_FILE, "w") as f:
                 f.write(str(port))
         except OSError:
             pass
-    return devices, message
+    elif state is not None:  # not Wireless debugging: don't leave it listed
+        adb("disconnect", serial, timeout=10)
+    return adb_devices(), message
 
 
 def open_local_ports(lo=30000, hi=61000, skip=(5037, 8765)):
@@ -357,6 +378,7 @@ def adb_startup():
         sync_adb_keys()
         adb("kill-server")  # drop any ADB server started earlier with an unpaired key
         log("adb:", adb_connect())
+        drop_stale()
     finally:
         ADB_READY.set()
 
@@ -820,7 +842,9 @@ def make_handler(bridge):
                 self.send_json(*bridge.set_model(data.get("model")))
             elif path == "/adb":
                 ADB_READY.wait(60)  # let the startup connection attempt finish first
-                self.send_json(200, adb_connect(data.get("port")))
+                result = adb_connect(data.get("port"))
+                drop_stale()
+                self.send_json(200, result)
             elif path == "/shutdown":
                 self.send_json(200, {"ok": True})
                 threading.Thread(target=bridge.shutdown, daemon=True).start()
