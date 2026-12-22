@@ -66,7 +66,9 @@ The launch command holds `termux-wake-lock` for the bridge's lifetime and releas
 
 **Self-connecting ADB.** The bridge connects ADB to the phone's own wireless-debugging port.
 The port changes over time, so it tries `getprop service.adb.tls.port`, then mDNS, then the
-last known port, then a scan of local ports. It reuses the ADB key that was paired in Termux.
+last known port, then a scan of local ports. Ports that turn out not to be ADB are
+disconnected immediately, so ADB's device list only ever shows the phone. It reuses the ADB
+key that was paired in Termux.
 
 **Conversations and models.** Each chat maps to a Claude Code session and continues with
 `--resume`, so switching chats or models keeps context. The available models are read from
