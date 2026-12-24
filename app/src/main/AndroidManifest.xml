@@ -9,6 +9,10 @@
     <!-- Voice input: the microphone is used only while the mic button is on. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
+    <!-- Pairing with Wireless debugging: the code is typed into a notification (so Settings
+         can stay open), and the pairing screen is found on the local network (mDNS). -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
     <queries>
         <package android:name="com.termux" />
         <!-- Lets the app find Android's speech recognizer (for voice input). -->
@@ -35,6 +39,17 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Termux reports the result of setup commands here (through a PendingIntent,
+             so it doesn't need to be exported). -->
+        <receiver
+            android:name=".TermuxResultReceiver"
+            android:exported="false" />
+
+        <!-- The pairing code typed into the notification (through a PendingIntent). -->
+        <receiver
+            android:name=".PairingCodeReceiver"
+            android:exported="false" />
     </application>
 
 </manifest>
