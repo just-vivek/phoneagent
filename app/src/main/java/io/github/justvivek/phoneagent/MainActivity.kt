@@ -124,6 +124,7 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
 
     private val vm: AgentViewModel by viewModels()
+    private val setup: SetupViewModel by viewModels()
 
     private val pickFiles =
         registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -153,10 +154,30 @@ class MainActivity : ComponentActivity() {
             }
             PhoneAgentTheme(darkTheme = dark) {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                    AgentScreen(vm, onStart = ::startBridge, onAttach = { pickFiles.launch(arrayOf("*/*")) })
+                    if (setup.showSetup) {
+                        SetupScreen(
+                            setup,
+                            onFinished = { if (vm.state != BridgeState.READY) startBridge() },
+                            onStopBridge = vm::shutdownBridge,
+                            onDeleteChats = vm::deleteAllChats,
+                        )
+                    } else {
+                        AgentScreen(
+                            vm,
+                            onStart = ::startBridge,
+                            onAttach = { pickFiles.launch(arrayOf("*/*")) },
+                            onOpenSetup = { setup.reopen() },
+                        )
+                    }
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Coming back from Termux, F-Droid or Settings: see what changed.
+        if (setup.showSetup) setup.refresh()
     }
 
     private fun startBridge() {
@@ -166,14 +187,14 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun AgentScreen(vm: AgentViewModel, onStart: () -> Unit, onAttach: () -> Unit) {
+fun AgentScreen(vm: AgentViewModel, onStart: () -> Unit, onAttach: () -> Unit, onOpenSetup: () -> Unit) {
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {
             ModalDrawerSheet {
-                HistoryPanel(vm, onDone = { scope.launch { drawerState.close() } })
+                HistoryPanel(vm, onDone = { scope.launch { drawerState.close() } }, onOpenSetup = onOpenSetup)
             }
         },
     ) {
@@ -199,7 +220,7 @@ private fun dateGroup(time: Long): String {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun HistoryPanel(vm: AgentViewModel, onDone: () -> Unit) {
+private fun HistoryPanel(vm: AgentViewModel, onDone: () -> Unit, onOpenSetup: () -> Unit) {
     var toDelete by remember { mutableStateOf<ConversationMeta?>(null) }
     var toRename by remember { mutableStateOf<ConversationMeta?>(null) }
     var menuFor by remember { mutableStateOf<String?>(null) }
@@ -330,7 +351,7 @@ private fun HistoryPanel(vm: AgentViewModel, onDone: () -> Unit) {
             }
         }
     }
-    if (showSettings) SettingsDialog(vm, onDismiss = { showSettings = false })
+    if (showSettings) SettingsDialog(vm, onDismiss = { showSettings = false }, onOpenSetup = { onDone(); onOpenSetup() })
     toDelete?.let { c ->
         AlertDialog(
             onDismissRequest = { toDelete = null },
@@ -633,12 +654,20 @@ private fun TemporaryEmptyState() {
 }
 
 @Composable
-private fun SettingsDialog(vm: AgentViewModel, onDismiss: () -> Unit) {
+private fun SettingsDialog(vm: AgentViewModel, onDismiss: () -> Unit, onOpenSetup: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Settings") },
         text = {
             Column {
+                Text("Setup", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Text(
+                    "Check Termux, Linux, Claude Code and sign-in, and fix anything missing.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                TextButton(onClick = { onDismiss(); onOpenSetup() }) { Text("Open setup") }
+                HorizontalDivider(Modifier.padding(vertical = 8.dp))
                 Text("Theme", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(4.dp))
                 ThemeMode.entries.forEach { mode ->
@@ -772,34 +801,122 @@ private fun AdbPanel(vm: AgentViewModel) {
                 else MaterialTheme.colorScheme.error,
                 modifier = Modifier.weight(1f),
             )
-            if (!connected && !vm.adbChecking) {
+            if (!connected && !vm.adbChecking && !vm.pairing) {
                 TextButton(onClick = { vm.connectAdb(null) }) { Text("Retry") }
             }
         }
-        if (!connected && !vm.adbChecking) {
+        if (vm.pairing) {
+            PairingSteps(vm)
+        } else if (!connected && !vm.adbChecking) {
             vm.adbMessage?.let {
                 Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Text(
-                "Enter the port shown at the top of Settings → Developer options → Wireless debugging:",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(
-                    value = port,
-                    onValueChange = { port = it.filter(Char::isDigit).take(5) },
-                    placeholder = { Text("Port") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.weight(1f),
+            val context = LocalContext.current
+            val notifyPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+                vm.startPairing() // without the notification the app's own code box (below) still works
+            }
+            val pair = {
+                if (android.os.Build.VERSION.SDK_INT >= 33 &&
+                    context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                ) notifyPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                else vm.startPairing()
+            }
+            Spacer(Modifier.height(4.dp))
+            if (vm.adbNeedsPairing) {
+                Button(onClick = pair) { Text("Pair") }
+            } else {
+                OutlinedButton(onClick = pair) { Text("Pair") }
+            }
+            var manual by rememberSaveable { mutableStateOf(false) }
+            TextButton(onClick = { manual = !manual }, contentPadding = PaddingValues(0.dp)) {
+                Text(if (manual) "Hide manual options" else "Enter the port yourself")
+            }
+            if (manual) {
+                Text(
+                    "Already paired? Enter the port shown at the top of Settings → Developer options → Wireless debugging:",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Spacer(Modifier.width(8.dp))
-                Button(onClick = { vm.connectAdb(port) }, enabled = port.isNotEmpty()) { Text("Connect") }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = port,
+                        onValueChange = { port = it.filter(Char::isDigit).take(5) },
+                        placeholder = { Text("Port") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Button(onClick = { vm.connectAdb(port) }, enabled = port.isNotEmpty()) { Text("Connect") }
+                }
+                Spacer(Modifier.height(8.dp))
+                ManualPairing(vm)
             }
         }
     }
     HorizontalDivider()
+}
+
+/** While pairing: what to do in Settings, and a code box in the app as a fallback. */
+@Composable
+private fun PairingSteps(vm: AgentViewModel) {
+    val context = LocalContext.current
+    val hint = MaterialTheme.colorScheme.onSurfaceVariant
+    Text(
+        "1. In Wireless debugging, tap \u201cPair device with pairing code\u201d and keep that screen open.\n" +
+            "2. Pull down the notification shade and type the 6-digit code into PhoneAgent's notification.",
+        style = MaterialTheme.typography.bodySmall,
+        color = hint,
+    )
+    vm.pairingStatus?.let {
+        Spacer(Modifier.height(4.dp))
+        Text(it, style = MaterialTheme.typography.bodySmall)
+    }
+    Row {
+        TextButton(onClick = { AdbPairing.openWirelessDebugging(context) }) { Text("Open Wireless debugging") }
+        TextButton(onClick = vm::cancelPairing) { Text("Cancel") }
+    }
+    Text(
+        "No notification? Use split screen with Settings and enter the code here:",
+        style = MaterialTheme.typography.bodySmall,
+        color = hint,
+    )
+    ManualPairing(vm)
+}
+
+/** Pairing port and code typed in the app (for when the notification can't be used). */
+@Composable
+private fun ManualPairing(vm: AgentViewModel) {
+    var pairPort by rememberSaveable { mutableStateOf("") }
+    var code by rememberSaveable { mutableStateOf("") }
+    val found = vm.pairingPort
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        if (found == null) {
+            OutlinedTextField(
+                value = pairPort,
+                onValueChange = { pairPort = it.filter(Char::isDigit).take(5) },
+                placeholder = { Text("Pairing port") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(8.dp))
+        }
+        OutlinedTextField(
+            value = code,
+            onValueChange = { code = it.filter(Char::isDigit).take(6) },
+            placeholder = { Text("Code") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(8.dp))
+        val portToUse = found?.toString() ?: pairPort
+        Button(
+            onClick = { vm.pairAdb(portToUse, code, AdbPairing.connectPort) },
+            enabled = portToUse.isNotEmpty() && code.length == 6 && !vm.adbChecking,
+        ) { Text("Pair") }
+    }
 }
 
 @Composable

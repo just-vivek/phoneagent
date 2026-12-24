@@ -118,6 +118,19 @@ class AgentViewModel(app: Application) : AndroidViewModel(app) {
     var adbChecking by mutableStateOf(false)
         private set
 
+    /** The bridge reached Wireless debugging but its ADB key isn't paired yet. */
+    var adbNeedsPairing by mutableStateOf(false)
+        private set
+
+    /** Pairing is under way (waiting for the code from the notification). */
+    var pairing by mutableStateOf(false)
+        private set
+    var pairingStatus by mutableStateOf<String?>(null)
+        private set
+    /** Port of the open "pair with code" screen, once found on the network. */
+    var pairingPort by mutableStateOf<Int?>(null)
+        private set
+
     /** The open conversation. */
     val items = mutableStateListOf<ChatItem>()
 
@@ -187,6 +200,9 @@ class AgentViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         persist()
+        AdbPairing.onCode = null
+        AdbPairing.onStatus = null
+        adbWatch?.stop()
         super.onCleared()
     }
 
@@ -288,7 +304,12 @@ class AgentViewModel(app: Application) : AndroidViewModel(app) {
         state = BridgeState.READY
         statusText = "Ready"
         startEvents(c)
-        connectAdb(null)
+        watchWirelessDebugging()
+        viewModelScope.launch {
+            // mDNS usually answers within a few hundred ms; with its port the bridge connects at once.
+            repeat(15) { if (adbHint == null) delay(100) }
+            if (client === c && adbDevices.isEmpty() && !adbChecking) connectAdb(null)
+        }
         // Fetch the model list in the background (while Claude is idle) so the picker opens instantly.
         viewModelScope.launch {
             delay(20_000)
@@ -586,11 +607,27 @@ class AgentViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) { runCatching { c.post("/cancel") } }
     }
 
+    /** Wireless debugging's connect port, as announced on the network (mDNS). */
+    private var adbHint: Int? = null
+    private var adbWatch: AdbMdns? = null
+
+    /** Like Shizuku: Android announces Wireless debugging's port over mDNS within about a
+     *  second, and again whenever it changes. Connect whenever it (re)appears. */
+    private fun watchWirelessDebugging() {
+        if (adbWatch != null) return
+        adbWatch = AdbMdns(getApplication(), AdbMdns.CONNECT, onLost = { adbHint = null }) { port ->
+            adbHint = port
+            if (state == BridgeState.READY && adbDevices.isEmpty() && !adbChecking && !pairing) connectAdb(null)
+        }.also { it.start() }
+    }
+
     fun connectAdb(port: String?) {
         val c = client ?: return
         adbChecking = true
         val body = JSONObject()
         port?.trim()?.toIntOrNull()?.let { body.put("port", it) }
+        val hint = adbHint
+        hint?.let { body.put("hint", it) }
         viewModelScope.launch(Dispatchers.IO) {
             val reply = runCatching { c.post("/adb", body, 90_000).second }.getOrNull()
             withContext(Dispatchers.Main) {
@@ -602,6 +639,62 @@ class AgentViewModel(app: Application) : AndroidViewModel(app) {
                 val list = reply.optJSONArray("devices")
                 adbDevices = (0 until (list?.length() ?: 0)).map { list!!.getString(it) }
                 adbMessage = reply.optString("message").ifBlank { null }
+                adbNeedsPairing = adbDevices.isEmpty() && reply.optBoolean("pair")
+                // The port showed up (or changed) while this was running: try it.
+                if (adbDevices.isEmpty() && adbHint != null && adbHint != hint && port == null) connectAdb(null)
+            }
+        }
+    }
+
+    /** Starts pairing: watches for the pairing screen and puts a code box in a notification. */
+    fun startPairing() {
+        val ctx = getApplication<Application>()
+        AdbPairing.onCode = { port, code, connectPort ->
+            pairAdb(port.toString(), code, connectPort ?: adbHint, viaNotification = true)
+        }
+        AdbPairing.onStatus = { text, waiting ->
+            pairing = waiting
+            pairingStatus = text.ifBlank { null }
+            pairingPort = AdbPairing.pairingPort
+        }
+        pairing = true
+        pairingPort = null
+        AdbPairing.start(ctx)
+        AdbPairing.openWirelessDebugging(ctx)
+    }
+
+    fun cancelPairing() {
+        AdbPairing.cancel(getApplication())
+        pairing = false
+        pairingStatus = null
+        pairingPort = null
+    }
+
+    /** Pairs through the bridge, with a port and code typed in the app or the notification. */
+    fun pairAdb(port: String, code: String, connectPort: Int? = null, viaNotification: Boolean = false) {
+        val ctx = getApplication<Application>()
+        val c = client
+        if (c == null) {
+            if (viaNotification) AdbPairing.finished(ctx, false, "PhoneAgent isn't connected to the bridge. Tap Start first.")
+            return
+        }
+        adbChecking = true
+        val body = JSONObject().put("port", port.trim()).put("code", code.trim())
+        (connectPort ?: adbHint)?.let { body.put("connect_port", it) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val reply = runCatching { c.post("/adb/pair", body, 120_000).second }.getOrNull()
+            withContext(Dispatchers.Main) {
+                adbChecking = false
+                val ok = reply?.optBoolean("ok") == true
+                val message = reply?.optString("message")?.ifBlank { null }
+                    ?: "Couldn't ask the bridge to pair."
+                if (reply != null) {
+                    val list = reply.optJSONArray("devices")
+                    adbDevices = (0 until (list?.length() ?: 0)).map { list!!.getString(it) }
+                }
+                adbMessage = message
+                if (ok) adbNeedsPairing = false
+                if (viaNotification || AdbPairing.active) AdbPairing.finished(ctx, ok, message)
             }
         }
     }
@@ -766,7 +859,23 @@ class AgentViewModel(app: Application) : AndroidViewModel(app) {
 
     fun deleteConversation(id: String) {
         if (busy && id == currentId) return
-        // Remove the chat's image thumbnails kept by the app.
+        val session = if (id == currentId) sessionId else store.load(id)?.str("session")
+        deleteLocalFiles(id)
+        // Its attachments and Claude Code's record of it live in Debian; remove those too
+        // (if the bridge is running).
+        client?.let { c ->
+            viewModelScope.launch(Dispatchers.IO) {
+                val body = JSONObject().put("conversation", id)
+                session?.let { body.put("session_id", it) }
+                runCatching { c.post("/forget", body) }
+            }
+        }
+        conversations.removeAll { it.id == id }
+        if (id == currentId) beginNewConversation()
+    }
+
+    /** Deletes what the app itself keeps for a chat: thumbnails, saved files and the chat. */
+    private fun deleteLocalFiles(id: String) {
         store.load(id)?.optJSONArray("items")?.let { arr ->
             for (i in 0 until arr.length()) {
                 attachmentsFrom(arr.optJSONObject(i)?.optJSONArray("attachments"))
@@ -776,14 +885,46 @@ class AgentViewModel(app: Application) : AndroidViewModel(app) {
         // Files kept from a temporary chat that was saved.
         java.io.File(getApplication<Application>().filesDir, "kept/$id").deleteRecursively()
         store.delete(id)
-        // Its attachments live in Debian; remove them too (if the bridge is running).
-        client?.let { c ->
-            viewModelScope.launch(Dispatchers.IO) {
-                runCatching { c.post("/attachments/delete", JSONObject().put("conversation", id)) }
+    }
+
+    /**
+     * Deletes every chat from the app (used by Remove setup). What Debian keeps for
+     * them is removed separately, by setup.sh's "forget-chats" step.
+     */
+    fun deleteAllChats() {
+        if (temporary) closeTemporary(flush = false)
+        conversations.map { it.id }.forEach(::deleteLocalFiles)
+        conversations.clear()
+        val app = getApplication<Application>()
+        listOf("thumbs", "kept", "temp").forEach { java.io.File(app.filesDir, it).deleteRecursively() }
+        java.io.File(app.cacheDir, "pasted").deleteRecursively()
+        prefs.edit { remove("tempPending") }
+        beginNewConversation()
+    }
+
+    /**
+     * Stops the bridge but leaves Termux running (Remove setup still needs Termux).
+     * Temporary chats are wiped first, as on Stop.
+     */
+    suspend fun shutdownBridge() {
+        // A bridge may still be running even if the app lost touch with it (e.g. after an error).
+        val c = client ?: prefs.getString("token", null)?.let { BridgeClient(it) }
+        withContext(Dispatchers.Main) {
+            persist()
+            if (temporary) {
+                closeTemporary(flush = false)
+                beginNewConversation()
             }
+            disconnect()
+            state = BridgeState.STOPPED
+            statusText = "Tap Start to launch Claude Code in Termux."
+            prefs.edit { remove("token") }
         }
-        conversations.removeAll { it.id == id }
-        if (id == currentId) beginNewConversation()
+        if (c != null) withContext(Dispatchers.IO) {
+            forgetTemps(c)
+            val stopped = runCatching { c.post("/shutdown", readTimeoutMs = 3_000) }.isSuccess
+            if (stopped) delay(2_000) // let the bridge and Debian wind down
+        }
     }
 
     private fun beginNewConversation() {
@@ -963,6 +1104,15 @@ class AgentViewModel(app: Application) : AndroidViewModel(app) {
             }
             "reset" -> currentAssistant = null
             "note" -> note(ev.optString("text"), false)
+            "adb" -> { // the bridge (re)connected ADB by itself, or lost it
+                val list = ev.optJSONArray("devices")
+                adbDevices = (0 until (list?.length() ?: 0)).map { list!!.getString(it) }
+                if (!adbChecking) {
+                    adbMessage = ev.optString("message").ifBlank { null }
+                    adbNeedsPairing = adbDevices.isEmpty() && ev.optBoolean("pair")
+                }
+                return // not part of the chat
+            }
             else -> return // pings and unknown events change nothing
         }
         dirty = true

@@ -64,14 +64,36 @@ Every failure path (timeout, bridge unreachable, malformed reply) resolves to **
 **Surviving aggressive battery management.** Some Android skins freeze background processes.
 The launch command holds `termux-wake-lock` for the bridge's lifetime and releases it on exit.
 
-**Self-connecting ADB.** The bridge connects ADB to the phone's own wireless-debugging port.
-The port changes over time, so it tries `getprop service.adb.tls.port`, then mDNS, then the
-last known port, then a scan of local ports. Ports that turn out not to be ADB are
-disconnected immediately, so ADB's device list only ever shows the phone. It reuses the ADB
-key that was paired in Termux.
+**Starting Claude Code under proot.** The bridge starts Claude Code without `ANDROID_ROOT`.
+With it set, Bun 1.5 (bundled from Claude Code 2.1.347) crashes under proot with
+"panic: malloc: pointer is not the start of an allocated block"
+([oven-sh/bun#50912](https://github.com/oven-sh/bun/issues/50912)). Nothing inside Debian needs it.
+
+**Self-connecting ADB.** The bridge connects ADB to the phone's own wireless-debugging port,
+which changes over time. The app finds it the way Shizuku does: Android announces Wireless
+debugging over mDNS (`_adb-tls-connect._tcp`), and the app watches for it (only this phone's
+address) and passes the port to the bridge as a hint, within about a second and again whenever
+the port changes. The bridge also tries the listening port owned by the shell user (uid 2000)
+in `/proc/net/tcp6`, where Android lets apps read it, and the last port that worked. It never
+scans ports. The bridge talks to the ADB server directly over its socket (`host:devices`,
+`host:connect:...`, `host:pair:...`), the protocol the `adb` program itself uses, because
+running `adb` under proot costs about a second per call. Entries that aren't a working
+connection are disconnected, so ADB's device list only ever shows the phone. A watcher
+re-checks every 15 seconds and sends the app an `adb` event when the connection changes.
+
+**Pairing.** Wireless debugging only accepts ADB keys that were paired with it. If adbd's
+port is known and the TLS handshake is refused, the bridge reports `"pair": true` instead of
+searching further. Pairing runs from the app: it finds the "Pair device with pairing code"
+screen through mDNS (`_adb-tls-pairing._tcp`, only this phone's address) and posts a
+notification with a reply box, so the code can be typed while Settings stays open. The code
+goes to the bridge's `/adb/pair`, which runs `adb pair`, copies the now-trusted key into
+Termux's home (so every later ADB server reuses it), and connects. A code box in the app is
+the fallback (split screen).
 
 **Conversations and models.** Each chat maps to a Claude Code session and continues with
-`--resume`, so switching chats or models keeps context. The available models are read from
+`--resume`, so switching chats or models keeps context. If Claude Code's transcript of a
+session is gone (for example after Remove setup), the bridge starts a fresh session and adds a
+note to the chat instead of failing. The available models are read from
 Claude Code itself (an `initialize` control request) and cached for 24 hours, rather than
 being hard-coded.
 
@@ -90,7 +112,7 @@ All requests require the `X-Token` header. The server binds to `127.0.0.1` only.
 | POST | `/cancel` | Stop the current reply |
 | POST | `/new` | Start a new conversation |
 | POST | `/model` | Switch model |
-| POST | `/forget` | Delete a temporary chat's attachments and transcript |
+| POST | `/forget` | Delete a chat's attachments and transcript (deleted or temporary chats) |
 | POST | `/attachments/delete` | Delete a chat's attachments |
 | POST | `/adb` | Retry the ADB connection |
 | POST | `/shutdown` | Stop the bridge |
@@ -103,6 +125,9 @@ All requests require the `X-Token` header. The server binds to `127.0.0.1` only.
 - **Temporary chats** are never written to history. On leaving them, the app deletes their
   attachments and Claude Code's transcript files. Deletions that can't run immediately (the
   bridge is stopped) are queued and retried.
+- **Deleting a chat** also deletes its attachments and Claude Code's transcript in Debian.
+- **Remove setup** (Settings → Open setup) can delete all chats, sign Claude Code out, remove
+  Debian, and turn off Termux's app access. Termux's packages and the ADB pairing key stay.
 - **Voice input** uses Android's speech recognizer, only while the mic button is active.
 
 ## Security model
@@ -120,4 +145,4 @@ All requests require the `X-Token` header. The server binds to `127.0.0.1` only.
 - [Termux](https://f-droid.org/packages/com.termux/) from F-Droid, with
   `allow-external-apps = true`
 - Debian via `proot-distro`, with Python 3 and Claude Code installed and signed in
-- Wireless debugging paired once from Termux
+- Wireless debugging paired once (from the app)

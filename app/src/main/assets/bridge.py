@@ -28,7 +28,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = 11
+VERSION = 16
 TERMUX_HOME = "/data/data/com.termux/files/home"
 
 
@@ -63,9 +63,14 @@ ALIAS_MODELS = [
 
 
 def claude_env():
-    """Environment for Claude Code: the home where it is installed and logged in."""
-    return dict(os.environ, HOME=CLAUDE_HOME,
-                PATH=os.path.join(CLAUDE_HOME, ".local", "bin") + ":" + os.environ.get("PATH", ""))
+    """Environment for Claude Code: the home where it is installed and logged in.
+    Without ANDROID_ROOT: Bun 1.5 (in Claude Code 2.1.347+) crashes under proot when it
+    is set ("panic: malloc: pointer is not the start of an allocated block",
+    oven-sh/bun#50912). Nothing in Debian needs it."""
+    env = dict(os.environ, HOME=CLAUDE_HOME,
+               PATH=os.path.join(CLAUDE_HOME, ".local", "bin") + ":" + os.environ.get("PATH", ""))
+    env.pop("ANDROID_ROOT", None)
+    return env
 
 
 def find_models(obj):
@@ -152,6 +157,17 @@ TEMP_NOTE = (
 SESSION_ID = re.compile(r"^[0-9a-fA-F-]{8,64}$")
 
 
+def transcript_exists(session_id):
+    """Whether Claude Code still has the transcript needed to --resume a session."""
+    if not CLAUDE_HOME:
+        return False
+    projects = os.path.join(CLAUDE_HOME, ".claude", "projects")
+    for _root, _dirs, files in os.walk(projects):
+        if session_id + ".jsonl" in files:
+            return True
+    return False
+
+
 def log(*parts):
     print(*parts, file=sys.stderr, flush=True)
 
@@ -235,6 +251,8 @@ def ask_bridge(port, token, args):
 # --------------------------------------------------------------------------
 
 def adb(*args, timeout=20):
+    """Runs the adb program. Slow here (~1 s: it starts under proot), so only for
+    starting and stopping the server; everything else uses adb_host()."""
     try:
         r = subprocess.run(["adb", *args], capture_output=True, text=True, timeout=timeout)
         return (r.stdout + r.stderr).strip()
@@ -242,18 +260,64 @@ def adb(*args, timeout=20):
         return f"error: {e}"
 
 
+ADB_SERVER = ("127.0.0.1", 5037)
+
+
+def _recv_exact(s, n):
+    data = b""
+    while len(data) < n:
+        chunk = s.recv(n - len(data))
+        if not chunk:
+            raise OSError("ADB server closed the connection")
+        data += chunk
+    return data
+
+
+def adb_host(service, timeout=10):
+    """Asks the ADB server directly, over its socket, with the same protocol the adb
+    program uses ("host:devices", "host:connect:...", "host:pair:..."). Takes
+    milliseconds instead of a second. Starts the server if it isn't running."""
+    for attempt in range(2):
+        try:
+            with socket.create_connection(ADB_SERVER, timeout=timeout) as s:
+                s.settimeout(timeout)
+                s.sendall(b"%04x%s" % (len(service), service.encode()))
+                status = _recv_exact(s, 4)
+                head = _recv_exact(s, 4)
+                while head in (b"OKAY", b"FAIL"):  # "host:pair" first accepts, then reports the result
+                    status, head = head, _recv_exact(s, 4)
+                length = int(head, 16)
+                text = _recv_exact(s, length).decode(errors="replace").strip()
+                return text if status == b"OKAY" else f"error: {text}"
+        except ConnectionRefusedError:
+            if attempt == 0:
+                adb("start-server", timeout=30)
+                continue
+            return "error: the ADB server isn't running"
+        except (OSError, ValueError) as e:
+            return f"error: {e}"
+    return "error: the ADB server isn't running"
+
+
+def adb_states():
+    """Every entry in ADB's list, as {serial: state} ("device", "offline", ...)."""
+    out = adb_host("host:devices")
+    if out.startswith("error:"):
+        return {}
+    return dict(l.split("\t", 1) for l in out.splitlines() if "\t" in l)
+
+
 def adb_devices():
-    out = adb("devices", timeout=10)
-    return [l.split("\t")[0] for l in out.splitlines()[1:] if l.endswith("\tdevice")]
+    return [serial for serial, state in adb_states().items() if state == "device"]
 
 
 PORT_FILE = os.path.join(TERMUX_HOME, ".phoneagent-adb-port")
 
 
 def sync_adb_keys():
-    """The phone trusts the ADB key that was paired from Termux. Copy it into
-    every home ADB might run from here, so a freshly started ADB server is
-    recognized too."""
+    """The phone trusts the ADB key that was paired from PhoneAgent (kept in Termux's
+    home). Copy it into every home ADB might run from here, so a freshly started
+    ADB server is recognized too."""
     src = os.path.join(TERMUX_HOME, ".android")
     if not os.path.exists(os.path.join(src, "adbkey")):
         return
@@ -269,19 +333,39 @@ def sync_adb_keys():
                 os.chmod(target, 0o600)
 
 
-def port_candidates():
-    """Ways to find the Wireless debugging port, most reliable first."""
-    ports = []
-    try:  # Android records the current port in a system property
-        p = subprocess.run(["/system/bin/getprop", "service.adb.tls.port"],
-                           capture_output=True, text=True, timeout=5).stdout.strip()
-        if p.isdigit() and p != "0":
-            ports.append(p)
-    except Exception:
-        pass
-    m = re.search(r"_adb-tls-connect\._tcp\.?\s+\S*?:(\d+)", adb("mdns", "services"))
-    if m:
-        ports.append(m.group(1))
+SHELL_UID = "2000"  # Android's "shell" user, which adbd (and so Wireless debugging) runs as
+
+
+def adbd_ports():
+    """Wireless debugging's port, read from the kernel's table of listening TCP
+    sockets: it's the one owned by the shell user (adbd). Instant and exact.
+    None if this Android doesn't let apps read the table."""
+    ports, readable = [], False
+    for path in ("/proc/net/tcp6", "/proc/net/tcp"):
+        try:
+            with open(path) as f:
+                lines = f.read().splitlines()[1:]
+            readable = True
+        except OSError:
+            continue
+        for line in lines:
+            parts = line.split()
+            # parts[1] = local address:port (hex), parts[3] = state (0A = listening), parts[7] = uid
+            if len(parts) > 7 and parts[3] == "0A" and parts[7] == SHELL_UID:
+                try:
+                    port = int(parts[1].rsplit(":", 1)[1], 16)
+                except ValueError:
+                    continue
+                if port != 5037:
+                    ports.append(port)
+    return list(dict.fromkeys(ports)) if readable else None
+
+
+def port_candidates(known, hint=None):
+    """Ports that may be Wireless debugging's, most reliable first. `hint` is the
+    port the app found through network discovery (mDNS), `known` adbd_ports()."""
+    ports = [str(hint)] if hint else []
+    ports += [str(p) for p in known or []]
     try:  # the last port that worked
         with open(PORT_FILE) as f:
             p = f.read().strip()
@@ -292,27 +376,23 @@ def port_candidates():
     return list(dict.fromkeys(ports))
 
 
-def adb_states():
-    """Every entry in ADB's list, as {serial: state} ("device", "offline", ...)."""
-    out = adb("devices", timeout=10)
-    return dict(l.split("\t", 1) for l in out.splitlines()[1:] if "\t" in l)
-
-
 def drop_stale():
     """Disconnect local entries that aren't a working connection. Without this,
-    every port tried while searching stays listed as "offline", and plain
-    `adb shell` then fails with "more than one device"."""
+    a port that was tried stays listed as "offline", and plain `adb shell` then
+    fails with "more than one device"."""
     for serial, state in adb_states().items():
         if state != "device" and serial.startswith(("localhost:", "127.0.0.1:")):
-            adb("disconnect", serial, timeout=10)
+            adb_host(f"host:disconnect:{serial}")
 
 
 def try_connect(port):
     serial = f"localhost:{port}"
-    message = adb("connect", serial)
+    message = adb_host(f"host:connect:{serial}", timeout=8)
     state = adb_states().get(serial)
-    if state not in (None, "device"):  # may still be finishing the handshake
-        time.sleep(0.5)
+    for _ in range(10):  # may still be finishing the handshake
+        if state in (None, "device"):
+            break
+        time.sleep(0.2)
         state = adb_states().get(serial)
     if state == "device":
         try:
@@ -320,67 +400,124 @@ def try_connect(port):
                 f.write(str(port))
         except OSError:
             pass
-    elif state is not None:  # not Wireless debugging: don't leave it listed
-        adb("disconnect", serial, timeout=10)
+    elif state is not None:  # not working: don't leave it listed
+        adb_host(f"host:disconnect:{serial}")
     return adb_devices(), message
 
 
-def open_local_ports(lo=30000, hi=61000, skip=(5037, 8765)):
-    """Ports that accept connections on this phone's loopback, in the range
-    Android picks Wireless debugging ports from. Closed ports refuse at once,
-    so the whole range takes only a few seconds."""
-    found = []
-    for port in range(lo, hi):
-        if port in skip:
-            continue
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(0.2)
-        try:
-            if s.connect_ex(("127.0.0.1", port)) == 0:
-                found.append(port)
-        except OSError:
-            pass
-        finally:
-            s.close()
-    return found
+NEEDS_PAIRING = ("Wireless debugging doesn't know PhoneAgent yet (this happens the first time, and "
+                 "after reinstalling Termux). Pair it once: tap Pair.")
+NOT_FOUND = ("Couldn't find Wireless debugging. Turn it on in Developer options (on Wi-Fi); "
+             "PhoneAgent connects as soon as it appears.")
 
 
-def adb_connect(port=None):
-    """Connect ADB to this phone: to the given port, or by finding the port."""
+def refused(message):
+    """adb's answer when Wireless debugging turned our key down: the TCP connection
+    worked but the TLS handshake didn't, because this key was never paired."""
+    return "failed to connect" in message or "failed to authenticate" in message
+
+
+def adb_connect(port=None, hint=None):
+    """Connect ADB to this phone: to the given port, or to the likely ports (the
+    app's mDNS hint, the socket table, the last port that worked). No searching
+    beyond that: the app watches for Wireless debugging and calls again with a hint.
+    "pair": True in the result means the port is right but this ADB key isn't paired."""
     if port:
         devices, message = try_connect(int(port))
-        return {"devices": devices, "message": "Connected." if devices else message}
+        if devices:
+            return {"devices": devices, "message": "Connected."}
+        return {"devices": [], "message": NEEDS_PAIRING if refused(message) else message,
+                "pair": refused(message)}
     devices = adb_devices()
     if devices:
         return {"devices": devices, "message": "Already connected."}
-    message = ""
-    tried = set()
-    for p in port_candidates():
-        tried.add(int(p))
+    known = adbd_ports()
+    for p in port_candidates(known, hint):
         devices, message = try_connect(p)
         if devices:
             return {"devices": devices, "message": f"Connected on port {p}."}
-    for p in open_local_ports():  # last resort: look for the port ourselves
-        if p in tried:
-            continue
-        devices, message = try_connect(p)
-        if devices:
-            return {"devices": devices, "message": f"Found Wireless debugging on port {p}."}
-    return {"devices": [], "message": message or "Couldn't find the Wireless debugging port automatically. "
-                                                  "Is Wireless debugging on?"}
+        if refused(message) and (int(p) in (known or []) or str(p) == str(hint)):
+            # It is Wireless debugging, it just doesn't trust us.
+            return {"devices": [], "message": NEEDS_PAIRING, "pair": True}
+    return {"devices": [], "message": NOT_FOUND}
+
+
+def save_adb_key():
+    """Keep the key that was just paired in Termux's home too, so sync_adb_keys()
+    hands the same (trusted) key to every later ADB server."""
+    src = os.path.join(os.path.expanduser("~"), ".android")
+    dst = os.path.join(TERMUX_HOME, ".android")
+    if os.path.realpath(src) == os.path.realpath(dst):
+        return
+    os.makedirs(dst, exist_ok=True)
+    for name in ("adbkey", "adbkey.pub"):
+        if os.path.exists(os.path.join(src, name)):
+            shutil.copyfile(os.path.join(src, name), os.path.join(dst, name))
+            os.chmod(os.path.join(dst, name), 0o600)
+
+
+def adb_pair(port, code, connect_port=None):
+    """Pair this ADB key with Wireless debugging ("Pair device with pairing code"),
+    then connect."""
+    if not str(port).isdigit() or not str(code).strip():
+        return {"ok": False, "devices": adb_devices(), "message": "Need the pairing port and code."}
+    out = adb_host(f"host:pair:{str(code).strip()}:127.0.0.1:{int(port)}", timeout=30)
+    if "Successfully paired" not in out:
+        last = out.splitlines()[-1].removeprefix("error: ") if out else "no answer from adb"
+        return {"ok": False, "devices": adb_devices(),
+                "message": f"Pairing didn't work ({last}). Check the code and try again; "
+                           "the code screen must still be open."}
+    try:
+        save_adb_key()
+    except OSError as e:
+        log("save_adb_key:", e)
+    result = {"devices": []}
+    for _ in range(10):  # Wireless debugging may need a moment to accept the new key
+        result = adb_connect(hint=connect_port)
+        if result["devices"]:
+            break
+        time.sleep(0.5)
+    drop_stale()
+    return {"ok": True, "devices": result["devices"],
+            "message": "Paired and connected." if result["devices"]
+            else "Paired. " + result.get("message", "")}
 
 
 ADB_READY = threading.Event()
 
 
-def adb_startup():
+def adb_startup(bridge):
     try:
         sync_adb_keys()
-        adb("kill-server")  # drop any ADB server started earlier with an unpaired key
+        adb("kill-server")  # drop any ADB server started earlier with another key
+        adb("start-server", timeout=30)
         log("adb:", adb_connect())
         drop_stale()
     finally:
         ADB_READY.set()
+    adb_watch(bridge)
+
+
+def adb_watch(bridge):
+    """Keeps ADB connected: Wireless debugging gets a new port whenever it's turned
+    on again or Wi-Fi reconnects. Checks every 15 s (cheaply, through the socket
+    table where Android allows it; the app's mDNS watch covers the rest) and tells
+    the app whenever the connection changes."""
+    last = None
+    while True:
+        devices = adb_devices()
+        pair = False
+        if not devices and adbd_ports():
+            result = adb_connect()
+            drop_stale()
+            devices, pair = result["devices"], bool(result.get("pair"))
+        if (devices, pair) != last:
+            if last is not None or devices:  # the app asks for the first state itself
+                bridge.emit({"type": "adb", "devices": devices, "pair": pair,
+                             "message": "Connected." if devices else NEEDS_PAIRING if pair
+                             else "Wireless debugging isn't connected."})
+            last = (devices, pair)
+        time.sleep(15)
 
 
 def result_text(content):
@@ -596,8 +733,8 @@ class Bridge:
         return 200, {"ok": True}
 
     def forget(self, conv, session_id):
-        """Deletes everything kept for a temporary chat: its attachments and
-        Claude Code's own transcript of the session."""
+        """Deletes everything kept for a chat (a closed temporary chat or one the
+        user deleted): its attachments and Claude Code's own transcript of the session."""
         removed = []
         if CONV_ID.match(conv or ""):
             folder = os.path.join(ATTACH_DIR, conv)
@@ -607,7 +744,7 @@ class Bridge:
         if session_id and SESSION_ID.match(session_id) and CLAUDE_HOME:
             with self.lock:
                 if self.session_id == session_id:
-                    self.stop_proc("Temporary chat closed.")
+                    self.stop_proc("Chat closed.")
                     self.session_id = None
             projects = os.path.join(CLAUDE_HOME, ".claude", "projects")
             for root, dirs, files in os.walk(projects):
@@ -638,7 +775,13 @@ class Bridge:
                 self.stop_proc("Switching conversation.")
                 self.session_id = session_id
                 self.temporary = bool(temporary)
+            lost = False
             if self.proc is None or self.proc.poll() is not None:
+                if self.session_id and not transcript_exists(self.session_id):
+                    # Claude Code's record of this chat is gone (for example after
+                    # Remove setup): carry on as a fresh conversation.
+                    self.session_id = None
+                    lost = True
                 try:
                     self.start_proc()
                 except OSError as e:
@@ -649,6 +792,9 @@ class Bridge:
                    # uri/thumb/mime are the app's own references, echoed back for its display.
                    "attachments": [{k: a.get(k) for k in ("name", "size", "uri", "thumb", "mime")}
                                    for a in attachments]})
+        if lost:
+            self.emit({"type": "note", "text": "Claude Code no longer has the earlier part of "
+                       "this chat, so it starts fresh from here."})
         msg = {"type": "user",
                "message": {"role": "user", "content": [{"type": "text", "text": prompt}]}}
         try:
@@ -842,9 +988,12 @@ def make_handler(bridge):
                 self.send_json(*bridge.set_model(data.get("model")))
             elif path == "/adb":
                 ADB_READY.wait(60)  # let the startup connection attempt finish first
-                result = adb_connect(data.get("port"))
+                result = adb_connect(data.get("port"), data.get("hint"))
                 drop_stale()
                 self.send_json(200, result)
+            elif path == "/adb/pair":
+                ADB_READY.wait(60)
+                self.send_json(200, adb_pair(data.get("port"), data.get("code"), data.get("connect_port")))
             elif path == "/shutdown":
                 self.send_json(200, {"ok": True})
                 threading.Thread(target=bridge.shutdown, daemon=True).start()
@@ -880,7 +1029,7 @@ def main():
     server = ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(bridge))
     server.daemon_threads = True
     bridge.server = server
-    threading.Thread(target=adb_startup, daemon=True).start()
+    threading.Thread(target=adb_startup, args=(bridge,), daemon=True).start()
 
     print(f"PhoneAgent bridge v{VERSION} running on 127.0.0.1:{a.port}")
     if not a.token:

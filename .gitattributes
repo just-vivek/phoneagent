@@ -1,0 +1,5 @@
+# Scripts that run on Android/Linux must keep Unix line endings,
+# even when the repository is checked out on Windows.
+*.sh    text eol=lf
+*.py    text eol=lf
+gradlew text eol=lf
