@@ -14,14 +14,31 @@ android {
         minSdk = 30
         targetSdk = 37
         versionCode = 1
-        versionName = "1.0"
+        versionName = "1.0.0"
+    }
+
+    // Release signing. The key and its passwords come from your own
+    // ~/.gradle/gradle.properties (phoneagent.storeFile, phoneagent.storePassword,
+    // phoneagent.keyAlias, phoneagent.keyPassword), never from this repository.
+    // Without them, release builds are simply left unsigned.
+    val releaseStore = providers.gradleProperty("phoneagent.storeFile").orNull
+    signingConfigs {
+        if (releaseStore != null) {
+            create("release") {
+                storeFile = file(releaseStore)
+                storePassword = providers.gradleProperty("phoneagent.storePassword").get()
+                keyAlias = providers.gradleProperty("phoneagent.keyAlias").get()
+                keyPassword = providers.gradleProperty("phoneagent.keyPassword").get()
+            }
+        }
     }
 
     buildTypes {
         release {
             optimization {
-                enable = false
+                enable = true
             }
+            signingConfig = signingConfigs.findByName("release")
         }
     }
     compileOptions {
