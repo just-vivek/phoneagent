@@ -1,8 +1,8 @@
 # PhoneAgent
 
 [![Build](https://github.com/just-vivek/phoneagent/actions/workflows/build.yml/badge.svg)](https://github.com/just-vivek/phoneagent/actions/workflows/build.yml)
-[![Latest release](https://img.shields.io/github/v/release/just-vivek/phoneagent)](https://github.com/just-vivek/phoneagent/releases/latest)
-[![License](https://img.shields.io/github/license/just-vivek/phoneagent)](LICENSE)
+[![Latest release](https://img.shields.io/badge/release-v1.0.0-blue)](https://github.com/just-vivek/phoneagent/releases/latest)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
 **Ask your Android phone what's wrong with it. Get a real answer, and a fix you approve.**
 
