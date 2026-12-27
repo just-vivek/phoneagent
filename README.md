@@ -4,12 +4,12 @@
 [![Latest release](https://img.shields.io/github/v/release/just-vivek/phoneagent)](https://github.com/just-vivek/phoneagent/releases/latest)
 [![License](https://img.shields.io/github/license/just-vivek/phoneagent)](LICENSE)
 
-**Ask your Android phone what's wrong with it, and get a real answer.**
+**Ask your Android phone what's wrong with it. Get a real answer, and a fix you approve.**
 
 PhoneAgent runs [Claude Code](https://docs.anthropic.com/en/docs/claude-code) on your phone
 and points it at the phone itself. Ask in plain words ("Why is my battery draining?"), and
 Claude investigates the way a developer would, with ADB: battery stats, storage, running
-apps, logs. Every command waits for your **Allow** before it runs.
+apps, logs. Then it can fix what it found. Every command waits for your **Allow** before it runs.
 
 No PC, no root, no cloud server of our own. Everything runs on the phone.
 
@@ -31,9 +31,21 @@ No PC, no root, no cloud server of our own. Everything runs on the phone.
 | *"My phone feels slow since yesterday. Find out why."* | What changed: updates, new apps, crashes in the logs |
 | *"What app keeps waking my phone at night?"* | Wakelocks and alarms |
 
-Claude explains what it found in short, plain language and can suggest fixes. If a fix changes
-something (like clearing a cache or force-stopping an app), it asks first. Each command shows up
-as a card, and nothing runs until you tap **Allow**.
+## What you can fix
+
+| Ask | What Claude does |
+|---|---|
+| *"Free up space without deleting my stuff."* | Clears app caches |
+| *"This app keeps crashing. Fix it."* | Reads its crash log, then force-stops it, clears its cache, or resets it |
+| *"Stop the app that keeps waking my phone."* | Stops that app from running in the background |
+| *"Turn off the preinstalled apps I never use."* | Disables them for you, no root needed, and easy to turn back on |
+| *"Take location access away from apps I don't use."* | Revokes those permissions |
+| *"Make my phone feel snappier."* | Shortens the system animations |
+
+Claude explains what it found in short, plain language, and says why before it runs anything
+that changes your phone. Each command shows up as a card with the exact command, and nothing runs
+until you tap **Allow**, so you can deny anything you're unsure about (like resetting an app,
+which deletes its data).
 
 <p align="center">
   <img src="docs/images/approval.png" width="250" alt="An approval card asking to run a command">
