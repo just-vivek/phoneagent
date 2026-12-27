@@ -1,5 +1,9 @@
 # PhoneAgent
 
+[![Build](https://github.com/just-vivek/phoneagent/actions/workflows/build.yml/badge.svg)](https://github.com/just-vivek/phoneagent/actions/workflows/build.yml)
+[![Latest release](https://img.shields.io/github/v/release/just-vivek/phoneagent)](https://github.com/just-vivek/phoneagent/releases/latest)
+[![License](https://img.shields.io/github/license/just-vivek/phoneagent)](LICENSE)
+
 **Ask your Android phone what's wrong with it, and get a real answer.**
 
 PhoneAgent runs [Claude Code](https://docs.anthropic.com/en/docs/claude-code) on your phone
