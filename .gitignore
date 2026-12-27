@@ -20,3 +20,8 @@ local.properties
 # Personal learning notes (kept local, never uploaded)
 /learning/
 __pycache__/
+
+# Signing keys (never commit)
+*.jks
+*.keystore
+/dist/
